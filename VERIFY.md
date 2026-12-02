@@ -101,6 +101,24 @@ The review queue and each pending problem page also show *automatic checks* of t
 or partial case, a variable the statement never uses. They are hints computed from the text, never a verdict: an
 empty list does not mean the statement is faithful.
 
+One loophole can be checked by Lean itself: a statement that says nothing. `tools/triviality.py` compiles a statement
+followed by a fixed battery of one-line tactics and reports which of them prove it: *vacuous* (true by logic alone:
+`∀ n, a n = a n`, `True`, the hypothesis is the goal), *definitional* (true once the file's own definitions are unfolded:
+it restates how its objects were defined, or checks a table copied from the source) or *decidable* (a general decision
+procedure settles it). Each tactic that closes a statement is a certificate, and a certificate is an ordinary proof file,
+so the checker of section 1 judges it like any other submission:
+
+```bash
+python3 -I tools/triviality.py probe statements/<id>.lean --fc .oma/formal-conjectures    # which tactics close it
+python3 -I tools/triviality.py certificate statements/<id>.lean <tactic id> > proofs/<id>.lean
+tools/check.sh proofs/<id>.lean verdict.json && cat verdict.json                          # accepted, or not
+```
+
+A report that quotes an accepted certificate needs no argument about what the statement means: anyone can run the three
+lines. The reverse does not hold: a statement no tactic closes may still be mis-stated (a degenerate case, the wrong
+question), which only a comparison with the source shows. The `triviality-audit` workflow runs the battery over every
+statement on main and lists the results next to the review verdicts.
+
 ## 4. Donate checking capacity
 
 Proof checks run on GitHub Actions. Self-hosted runners donated by organisations can raise capacity; they run

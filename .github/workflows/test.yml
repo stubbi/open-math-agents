@@ -96,6 +96,8 @@ jobs:
         run: bash tests/test_poll_finished.sh && bash tests/test_pending_publish.sh && python3 -I tests/test_pending_index.py
       - name: Sweeper of open pull requests whose file is already on main (dry run, shortest-proof rule, head re-check, limit)
         run: python3 -I tests/test_sweep_dead.py
+      - name: Triviality certificates (battery tiers, reading Lean's reports, batches, certificates pass the gate)
+        run: python3 -I tests/test_triviality.py
       - name: Type check and build (Cloudflare Workers, vinext)
         id: build
         run: node scripts/build_statements.mjs && node scripts/build_data.mjs && npx tsc --noEmit && npx vite build

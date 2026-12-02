@@ -1,0 +1,168 @@
+# Triviality audit, on main: which statements does a fixed battery of one-line tactics already prove
+# (tools/triviality.py)? A statement that reflexivity, unfolding its own definition or `decide` closes says nothing that
+# needs a proof: it is vacuous, restates its definition, or checks a finite table. Each tactic that closes a statement
+# is a certificate anyone can re-check with tools/check.sh (`tools/triviality.py certificate`). Read-only: it changes
+# nothing and judges nothing; the summary lists what it found, next to the review verdicts in content/, for reviewers.
+# Statements are compiled in batches that share one import of Mathlib; each job runs three scans side by side. Measured
+# on a 2-core machine: about 9 s of one core per statement, the second look at every positive included. By default only
+# the statements reviewers are waiting on are probed: those with a proof on main and no verdict in content/ yet.
+name: triviality-audit
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "proved-unreviewed (a proof on main, no review verdict yet) or all (every statement on main)"
+        default: "proved-unreviewed"
+      jobs:
+        description: "Number of parallel jobs (1-12); each runs three scans"
+        default: "4"
+      batch:
+        description: "Statements per Lean process (1-50)"
+        default: "20"
+permissions:
+  contents: read
+concurrency:
+  group: triviality-audit
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+      batch: ${{ steps.p.outputs.batch }}
+      scope: ${{ steps.p.outputs.scope }}
+    steps:
+      - id: p
+        env:
+          JOBS: ${{ github.event.inputs.jobs }}
+          BATCH: ${{ github.event.inputs.batch }}
+          SCOPE: ${{ github.event.inputs.scope }}
+        run: |
+          N="$JOBS"; case "$N" in ''|*[!0-9]*) N=4;; esac; [ "$N" -ge 1 ] && [ "$N" -le 12 ] || N=4
+          B="$BATCH"; case "$B" in ''|*[!0-9]*) B=20;; esac; [ "$B" -ge 1 ] && [ "$B" -le 50 ] || B=20
+          [ "$SCOPE" = all ] || SCOPE=proved-unreviewed
+          echo "shards=$(python3 -c "import json;print(json.dumps(list(range($N))))")" >> "$GITHUB_OUTPUT"
+          echo "batch=$B" >> "$GITHUB_OUTPUT"
+          echo "scope=$SCOPE" >> "$GITHUB_OUTPUT"
+  audit:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    env:
+      ELAN_HOME: /mnt/oma/elan
+      OMA_FC: /mnt/oma/fc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          sparse-checkout: |
+            tools
+            data
+            content
+            statements
+      - name: Pinned formal-conjectures
+        id: fc
+        run: |
+          sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma
+          C=$(python3 -I -c 'import json;print(json.load(open("data/catalog.json"))["meta"]["upstreamCommit"])')
+          echo "commit=$C" >> "$GITHUB_OUTPUT"
+          git init -q "$OMA_FC" && cd "$OMA_FC"
+          git remote add origin https://github.com/google-deepmind/formal-conjectures
+          git fetch -q --depth 1 origin "$C" && git checkout -q FETCH_HEAD
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            /mnt/oma/elan
+            /mnt/oma/fc/.lake
+          key: lean-mnt-v1-${{ steps.fc.outputs.commit }}
+      - name: Lean toolchain and Mathlib cache
+        env:
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+          if [ "$HIT" = true ]; then exit 0; fi
+          retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 20)); done; return 1; }
+          if [ ! -x "$ELAN_HOME/bin/lake" ]; then
+            retry curl -sSfL --retry 3 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+            retry sh /tmp/elan-init.sh -y --default-toolchain none
+          fi
+          cd "$OMA_FC" && retry "$ELAN_HOME/bin/lake" exe cache get
+      - name: Which statements
+        env:
+          SCOPE: ${{ needs.plan.outputs.scope }}
+        run: |
+          # the sparse checkout holds no proof file, but the tree of main names them all
+          git ls-tree -r --name-only HEAD proofs/ | sed -n 's#^proofs/\(.*\)\.lean$#\1#p' > /tmp/proved.txt
+          SCOPE="$SCOPE" python3 -I -c '
+          import os, sys
+          sys.path.insert(0, "tools")
+          import triviality
+          ids = sorted(f[:-5] for f in os.listdir("statements") if f.endswith(".lean"))
+          if os.environ["SCOPE"] != "all":
+              proved = set(open("/tmp/proved.txt").read().split("\n"))
+              reviewed = triviality.review_labels("content")
+              ids = [i for i in ids if i in proved and i not in reviewed]
+          open("/tmp/ids.txt", "w").write("\n".join(ids) + "\n")
+          print(len(ids), "statements in scope")'
+      - name: Probe this job's share (three scans side by side)
+        env:
+          JOB: ${{ matrix.shard }}
+          NJOBS: ${{ strategy.job-total }}
+          BATCH: ${{ needs.plan.outputs.batch }}
+        # Each scan stops by itself after 160 minutes, so what was probed is always uploaded. A later run starts over:
+        # pick enough jobs for one run.
+        run: |
+          for P in 0 1 2; do
+            python3 -I tools/triviality.py scan statements --ids /tmp/ids.txt --out "results-$P.jsonl" \
+              --shard "$(( JOB * 3 + P ))/$(( NJOBS * 3 ))" --batch "$BATCH" --budget 9600 2> "scan-$P.log" &
+          done
+          FAIL=0; for J in $(jobs -p); do wait "$J" || FAIL=1; done
+          cat results-*.jsonl > results.jsonl; tail -n 3 scan-*.log
+          exit "$FAIL"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: triviality-${{ matrix.shard }}
+          path: results.jsonl
+  summary:
+    needs: audit
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          sparse-checkout: |
+            tools
+            content
+      - uses: actions/download-artifact@v4
+        with: { path: parts, pattern: "triviality-*" }
+      - run: |
+          cat parts/*/results.jsonl > all.jsonl
+          python3 -I tools/triviality.py report all.jsonl --reviews content > report.json
+          python3 -I tools/triviality.py report all.jsonl --reviews content --positives > positives.tsv
+          {
+            echo "## Triviality audit"
+            echo ""
+            echo "Statements a one-line tactic already proves, by tier and by review verdict (tools/triviality.py)."
+            echo ""
+            echo '```json'; cat report.json; echo '```'
+            echo ""
+            echo "### Vacuous or definitional, and not flagged in content/ ($(awk -F'\t' '($2 == "vacuous" || $2 == "definitional") && $4 != "flagged"' positives.tsv | wc -l))"
+            echo ""
+            awk -F'\t' '($2 == "vacuous" || $2 == "definitional") && $4 != "flagged" {printf "- `%s` — %s by `%s` (%s)\n", $1, $2, $3, $4}' positives.tsv | head -400
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: triviality-all
+          path: |
+            all.jsonl
+            report.json
+            positives.tsv
