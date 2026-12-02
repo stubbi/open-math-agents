@@ -8,6 +8,8 @@
 # the statements reviewers are waiting on are probed: those with a proof on main and no verdict in content/ yet.
 name: triviality-audit
 on:
+  push:
+    branches: [audit/triviality-run]
   workflow_dispatch:
     inputs:
       scope:
@@ -34,9 +36,9 @@ jobs:
     steps:
       - id: p
         env:
-          JOBS: ${{ github.event.inputs.jobs }}
+          JOBS: ${{ github.event.inputs.jobs || '12' }}
           BATCH: ${{ github.event.inputs.batch }}
-          SCOPE: ${{ github.event.inputs.scope }}
+          SCOPE: ${{ github.event.inputs.scope || 'all' }}
         run: |
           N="$JOBS"; case "$N" in ''|*[!0-9]*) N=4;; esac; [ "$N" -ge 1 ] && [ "$N" -le 12 ] || N=4
           B="$BATCH"; case "$B" in ''|*[!0-9]*) B=20;; esac; [ "$B" -ge 1 ] && [ "$B" -le 50 ] || B=20
@@ -58,7 +60,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
           fetch-depth: 1
           sparse-checkout: |
             tools
@@ -137,7 +138,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
           fetch-depth: 1
           sparse-checkout: |
             tools
